@@ -1,7 +1,7 @@
 package server
 
 import (
-	"antardas/tcp-tunnel/protocol"
+	"antardas/tcp-tunnel/internal/protocol"
 	"bytes"
 	"fmt"
 	"io"

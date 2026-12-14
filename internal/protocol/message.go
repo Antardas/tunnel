@@ -15,6 +15,7 @@ const MaxBodySize = 10 * 1024 * 1024
 type Metadata struct {
 	ID         string      `json:"id"`
 	ClientId   string      `json:"clientId,omitempty"`
+	Token      string      `json:"token,omitempty"`
 	ClientHost string      `json:"clientHost,omitempty"`
 	ClientPort string      `json:"clientPort,omitempty"`
 	Type       string      `json:"type"`
