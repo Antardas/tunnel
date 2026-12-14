@@ -9,12 +9,13 @@ import (
 
 func main() {
 	clientId := flag.String("id", "", "Tunnel Client ID")
+	token := flag.String("token", "", "Tunnel token")
 	flag.Parse()
 
-	if *clientId == "" {
-		fmt.Fprintln(os.Stderr, "Error: client ID is required")
+	if *clientId == "" || *token == "" {
+		fmt.Fprintln(os.Stderr, "Error: client ID & Token is required")
 		os.Exit(1)
 	}
-	client.Connect(*clientId)
+	client.Connect(*clientId, *token)
 
 }

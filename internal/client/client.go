@@ -27,12 +27,12 @@ var localHTTPClient = &http.Client{
 	Transport: localTransport,
 }
 
-func Connect(clientId string) {
+func Connect(clientId, token string) {
 	// localTransport.MaxIdleConns = 100
 	// localTransport.MaxIdleConnsPerHost = 100
 	// localTransport.IdleConnTimeout = 90 * time.Second
 	for {
-		err := connectOnce(clientId)
+		err := connectOnce(clientId, token)
 		if err != nil {
 			fmt.Println("Tunnel Disconnected: ", err)
 		}
@@ -41,7 +41,7 @@ func Connect(clientId string) {
 	}
 }
 
-func connectOnce(clientId string) error {
+func connectOnce(clientId, token string) error {
 	fmt.Println("Connecting to the public server")
 
 	conn, err := net.DialTimeout("tcp", "tunnel.oshudstock.com:5135", 5*time.Second)
@@ -56,6 +56,7 @@ func connectOnce(clientId string) error {
 		ID:       uuid.NewString(),
 		ClientId: clientId,
 		Type:     "init",
+		Token:    token,
 	}
 	if err := protocol.WriteMessage(conn, meta, bytes.NewReader(nil), 0); err != nil {
 		return fmt.Errorf("sending init message: %w", err)
