@@ -1,51 +1,37 @@
 package server
 
 import (
+	"antardas/tcp-tunnel/internal/auth"
 	"antardas/tcp-tunnel/internal/protocol"
+	"antardas/tcp-tunnel/internal/tunnel"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 var (
-	tunnelConn  = make(map[string]*TunnelConnection)
-	ClientHosts = map[string][]string{
-		"1": {"port-5000.dev.oshudstock.com", "port-4000.dev.oshudstock.com"},
-		"2": {"port-5147.dev.oshudstock.com", "port-7000.dev.oshudstock.com"},
-		"3": {"test.localhost"},
-	}
-	HostClient = map[string]string{
-		"port-5000.dev.oshudstock.com": "1",
-		"port-4000.dev.oshudstock.com": "1",
-		"port-5147.dev.oshudstock.com": "2",
-		"port-7000.dev.oshudstock.com": "2",
-		"test.localhost":               "3",
-	}
-
-	HostPort = map[string]string{
-		"port-5000.dev.oshudstock.com": "5000",
-		"port-4000.dev.oshudstock.com": "4000",
-		"port-5147.dev.oshudstock.com": "5147",
-		"port-7000.dev.oshudstock.com": "7000",
-		"test.localhost":               "5147",
-	}
-	tunnelMu sync.Mutex
+	tunnelConn = make(map[string]*TunnelConnection)
+	tunnelMu   sync.Mutex
 )
 
-func Start() {
+func Start(repo *tunnel.Repository) {
 	listener, err := net.Listen("tcp", ":5135")
-	go startHTTPServer()
-
 	if err != nil {
 		panic(err)
 	}
+
+	go startHTTPServer(repo)
 
 	defer listener.Close()
 
@@ -53,45 +39,65 @@ func Start() {
 
 	for {
 		conn, err := listener.Accept()
-
 		if err != nil {
 			fmt.Println("Accept error", err)
 			continue
 		}
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		meta, _, err := protocol.ReadMessage(conn)
 		if err != nil {
 			fmt.Println("Error reading message from client:")
 			conn.Close()
 			continue
 		}
-		if meta.ClientId == "" {
-			fmt.Println("Rejected: ClientId is required")
+
+		if meta.Type != "init" {
+			fmt.Println("Rejected: expected init message")
+			conn.Close()
 			continue
 		}
-		tunnelMu.Lock()
 
-		if meta.Type == "init" {
-			tc := &TunnelConnection{
-				Conn:    conn,
-				Pending: make(map[string]chan Response),
-			}
-
-			tunnelConn[meta.ClientId] = tc
-
-			tunnelMu.Unlock()
-			go tc.ReadLoop(meta.ClientId)
-		} else {
-			tunnelMu.Unlock()
+		if meta.ClientId == "" || meta.Token == "" {
+			fmt.Println("Rejected: ClientId and Token are required")
+			conn.Close()
+			continue
 		}
+
+		hashedToken := auth.HashToken(meta.Token)
+		tunnel, err := repo.GetTunnelByTokenHash(context.Background(), hashedToken)
+		if err != nil {
+			fmt.Println("Tunnel authentication failed:", err)
+			conn.Close()
+			continue
+		}
+		if tunnel.Status != "active" {
+			fmt.Println("Tunnel is disabled")
+			conn.Close()
+			continue
+		}
+		tc := &TunnelConnection{
+			Conn:    conn,
+			Pending: make(map[string]chan Response),
+		}
+
+		connectionKey := tunnel.ID.String()
+
+		tunnelMu.Lock()
+		tunnelConn[connectionKey] = tc
+		tunnelMu.Unlock()
+		conn.SetReadDeadline(time.Time{})
+		go tc.ReadLoop(connectionKey)
 
 		fmt.Println("Tunnel client connected: ", meta.ClientId)
 	}
 
 }
 
-func startHTTPServer() {
+func startHTTPServer(repo *tunnel.Repository) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", handleHTTP)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		handleHTTP(repo, w, r)
+	})
 	fmt.Println("HTTP server listen on :5136")
 
 	if err := http.ListenAndServe(":5136", mux); err != nil {
@@ -99,7 +105,7 @@ func startHTTPServer() {
 	}
 }
 
-func handleHTTP(w http.ResponseWriter, r *http.Request) {
+func handleHTTP(repo *tunnel.Repository, w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	requestID := uuid.NewString()
 	defer func() {
@@ -112,22 +118,32 @@ func handleHTTP(w http.ResponseWriter, r *http.Request) {
 		host = hostname
 	}
 
-	clientId, ok := HostClient[host]
-	if !ok {
-		http.Error(w, "Unknown host", http.StatusNotFound)
+	localHost, err := repo.GetRouteByHostname(r.Context(), host)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			http.Error(w, "Unknown host", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
-	hostPort, ok := HostPort[host]
-	if !ok {
+	hostPort := localHost.LocalPort
+	if hostPort == 0 {
 		http.Error(w, "Port not configured", http.StatusNotFound)
 		return
 	}
 
 	bodyStarted := time.Now()
+	r.Body = http.MaxBytesReader(w, r.Body, int64(protocol.MaxBodySize))
 	body, err := io.ReadAll(r.Body)
 	log.Printf("[SERVER %s] request body read=%v bytes=%d", requestID, time.Since(bodyStarted), len(body))
 	if err != nil {
+		if _, ok := err.(*http.MaxBytesError); ok {
+			http.Error(w, "Big Request Body", http.StatusRequestEntityTooLarge)
+			return
+		}
+
 		http.Error(w, "Failed to read request body", http.StatusBadRequest)
 		return
 	}
@@ -136,7 +152,7 @@ func handleHTTP(w http.ResponseWriter, r *http.Request) {
 		ID:         requestID,
 		Type:       "request",
 		ClientHost: host,
-		ClientPort: hostPort,
+		ClientPort: strconv.Itoa(hostPort),
 		Method:     r.Method,
 		Path:       r.URL.Path,
 		RawQuery:   r.URL.RawQuery,
@@ -144,7 +160,7 @@ func handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tunnelMu.Lock()
-	tunnelConnClient, ok := tunnelConn[clientId]
+	tunnelConnClient, ok := tunnelConn[localHost.TunnelID.String()]
 	tunnelMu.Unlock()
 	if !ok {
 		http.Error(w, "Client has not established a connection", http.StatusBadGateway)
@@ -181,33 +197,41 @@ func handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	responseStarted := time.Now()
 	log.Printf("[SERVER %s] waiting for client response", requestID)
-	response := <-responseCh
-	log.Printf("[SERVER %s] response wait=%v", requestID, time.Since(responseStarted))
-	if response.Err != nil {
-		log.Printf("[SERVER %s] response error=%v", requestID, response.Err)
-		http.Error(w, "Failed to receive tunnel response", http.StatusBadGateway)
-		return
-	}
-
-	if meta.ID != response.Meta.ID {
-		log.Printf("[SERVER %s] response ID mismatch got=%s", requestID, response.Meta.ID)
-		http.Error(w, "Tunnel response mismatch", http.StatusBadGateway)
-		return
-	}
-
-	for key, values := range response.Meta.Headers {
-		for _, value := range values {
-			w.Header().Add(key, value)
+	select {
+	case response := <-responseCh:
+		log.Printf("[SERVER %s] response wait=%v", requestID, time.Since(responseStarted))
+		if response.Err != nil {
+			log.Printf("[SERVER %s] response error=%v", requestID, response.Err)
+			http.Error(w, "Failed to receive tunnel response", http.StatusBadGateway)
+			return
 		}
+
+		if meta.ID != response.Meta.ID {
+			log.Printf("[SERVER %s] response ID mismatch got=%s", requestID, response.Meta.ID)
+			http.Error(w, "Tunnel response mismatch", http.StatusBadGateway)
+			return
+		}
+
+		for key, values := range response.Meta.Headers {
+			for _, value := range values {
+				w.Header().Add(key, value)
+			}
+		}
+
+		status := response.Meta.StatusCode
+		if status == 0 {
+			status = http.StatusBadGateway
+		}
+
+		w.WriteHeader(status)
+		responseWriteStarted := time.Now()
+		_, err = w.Write(response.Body)
+		log.Printf("[SERVER %s] HTTP response write=%v bytes=%d status=%d err=%v", requestID, time.Since(responseWriteStarted), len(response.Body), status, err)
+	case <-r.Context().Done():
+		tunnelConnClient.PendingMu.Lock()
+		delete(tunnelConnClient.Pending, meta.ID)
+		tunnelConnClient.PendingMu.Unlock()
+
 	}
 
-	status := response.Meta.StatusCode
-	if status == 0 {
-		status = http.StatusBadGateway
-	}
-
-	w.WriteHeader(status)
-	responseWriteStarted := time.Now()
-	_, err = w.Write(response.Body)
-	log.Printf("[SERVER %s] HTTP response write=%v bytes=%d status=%d err=%v", requestID, time.Since(responseWriteStarted), len(response.Body), status, err)
 }
